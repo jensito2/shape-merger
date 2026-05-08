@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Shape Merger</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { overflow: hidden; background: #2a2a35; }
+  </style>
+</head>
+<body>
+<script src="https://cdn.jsdelivr.net/npm/pixi.js@7/dist/pixi.min.js"></script>
+<script>
+(function () {
+  const app = new PIXI.Application({
+    resizeTo: window,
+    backgroundColor: 0x2a2a35,
+    antialias: true,
+    resolution: window.devicePixelRatio || 1,
+    autoDensity: true,
+  });
+  document.body.appendChild(app.view);
+
+  app.stage.eventMode = 'static';
+  app.stage.hitArea = new PIXI.Rectangle(-10000, -10000, 30000, 30000);
+
+  // ── Audio ──────────────────────────────────────────────────────────────────
+  let audioCtx = null;
+
+  // Background fades dark-gray → black on first tap (also unblocks audio)
+  const BG_START = 0x2a2a35, BG_END = 0x0f0e17;
+  let bgMs = null; // null = not started, 0…1000 = animating, done when removed
+
+  const lerpColor = (a, b, t) => {
+    const r = Math.round(((a >> 16) & 0xff) + (((b >> 16) & 0xff) - ((a >> 16) & 0xff)) * t);
+    const g = Math.round(((a >>  8) & 0xff) + (((b >>  8) & 0xff) - ((a >>  8) & 0xff)) * t);
+    const v = Math.round(( a        & 0xff) + (( b        & 0xff) - ( a        & 0xff)) * t);
+    return (r << 16) | (g << 8) | v;
+  };
+
+  document.addEventListener('pointerdown', () => {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    else if (audioCtx.state === 'suspended') audioCtx.resume();
+    if (bgMs === null) bgMs = 0; // start transition
+  });
+
+  function playMergeSound(newSides) {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const ctx = audioCtx;
+      const t   = ctx.currentTime;
+
+      const osc  = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+
+      // Pitch rises with each new side; triangle=220 Hz, each step +65 Hz
+      const baseFreq = 220 + (newSides - 3) * 65;
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(baseFreq * 0.85, t);
+      osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.18, t + 0.07);
+
+      gain.gain.setValueAtTime(0, t);
+      gain.gain.linearRampToValueAtTime(0.25, t + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+
+      osc.start(t);
+      osc.stop(t + 0.28);
+    } catch (_) { /* audio unavailable */ }
+  }
+
+  // ── Colors & labels ────────────────────────────────────────────────────────
+  const PALETTE = [
+    0xff6b6b, // 3 – red
+    0x4ecdc4, // 4 – teal
+    0xffe66d, // 5 – yellow
+    0xa8e6cf, // 6 – mint
+    0xc9b8ff, // 7 – lavender
+    0x87ceeb, // 8 – sky
+    0xffb347, // 9 – orange
+    0xf48fb1, // 10 – pink
+    0xb2ff59, // 11+ – lime
+  ];
+  const colorFor = (n) => PALETTE[Math.min(n - 3, PALETTE.length - 1)];
+
+  const SHAPE_NAMES = ['Triangle','Square','Pentagon','Hexagon','Heptagon',
+                       'Octagon','Nonagon','Decagon','Hendecagon','Dodecagon'];
+  const nameFor = (n) => SHAPE_NAMES[n - 3] ?? `${n}-gon`;
+
+  // ── Squash-and-stretch helpers ─────────────────────────────────────────────
+  const lerp    = (a, b, t) => a + (b - a) * t;
+  const easeOut = (t) => 1 - Math.pow(1 - t, 2);
+
+  // t ∈ [0,1] over 0.3 s: squash → 0.7 (0.1s), stretch → 1.2 (0.1s), settle → 1.0 (0.1s)
+  function animScale(t) {
+    if (t < 1/3)      return lerp(1.0, 0.9, easeOut(t        / (1/3)));
+    else if (t < 2/3) return lerp(0.9, 1.1, easeOut((t - 1/3) / (1/3)));
+    else              return lerp(1.1, 1.0, easeOut((t - 2/3) / (1/3)));
+  }
+
+  // ── Layers ─────────────────────────────────────────────────────────────────
+  const shapeLayer  = new PIXI.Container();
+  const particleGfx = new PIXI.Graphics();
+  const uiLayer     = new PIXI.Container();
+  app.stage.addChild(shapeLayer, particleGfx, uiLayer);
+
+
+
+  // ── Drag + inertia tracking ────────────────────────────────────────────────
+  let dragTarget  = null;
+  let dragOffsetX = 0, dragOffsetY = 0;
+  let dragVelX    = 0, dragVelY    = 0;
+  let prevDragX   = 0, prevDragY   = 0, prevDragT = 0;
+
+  // Inertia decays to ~1% in 10 s at 60 fps: 0.9924^600 ≈ 0.01
+  const DAMPING   = 0.9924;
+  const MAX_THROW = 28; // px/frame cap
+
+  app.stage.on('pointermove', (e) => {
+    if (!dragTarget) return;
+    const nx  = e.global.x - dragOffsetX;
+    const ny  = e.global.y - dragOffsetY;
+    const now = performance.now();
+    const dtMs = now - prevDragT;
+    if (dtMs > 0) {
+      // px/ms → px/frame (16.67 ms per frame at 60 fps)
+      dragVelX = (nx - prevDragX) / dtMs * (1000 / 60);
+      dragVelY = (ny - prevDragY) / dtMs * (1000 / 60);
+    }
+    prevDragX = nx; prevDragY = ny; prevDragT = now;
+    dragTarget.gfx.x = nx;
+    dragTarget.gfx.y = ny;
+  });
+
+  const endDrag = () => {
+    if (dragTarget) {
+      const spd = Math.hypot(dragVelX, dragVelY);
+      if (spd > MAX_THROW) { dragVelX = dragVelX / spd * MAX_THROW; dragVelY = dragVelY / spd * MAX_THROW; }
+      dragTarget.ix = dragVelX;
+      dragTarget.iy = dragVelY;
+      dragTarget = null;
+    }
+    dragVelX = dragVelY = 0;
+  };
+  app.stage.on('pointerup',        endDrag);
+  app.stage.on('pointerupoutside', endDrag);
+
+  // ── Particles ──────────────────────────────────────────────────────────────
+  const particles = [];
+  function spawnBurst(x, y, color) {
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      const s = 2 + Math.random() * 3;
+      particles.push({ x, y, vx: Math.cos(a)*s, vy: Math.sin(a)*s,
+                       r: 4 + Math.random() * 5, alpha: 1, color });
+    }
+  }
+
+  // ── Shape class ────────────────────────────────────────────────────────────
+  const shapes = [];
+
+  class Shape {
+    constructor(x, y, sides, radius) {
+      this.sides         = sides;
+      this.radius        = radius;
+      this.alive         = true;
+      this.mergeCooldown = 0;
+      this.flashTimer    = 0;
+
+      const speed = 0.4 + Math.random() * 0.5;
+      const angle = Math.random() * Math.PI * 2;
+      this.vx       = Math.cos(angle) * speed; // constant ambient drift
+      this.vy       = Math.sin(angle) * speed;
+      this.ix       = 0; // throw inertia — decays to zero over ~10 s
+      this.iy       = 0;
+      this.rotSpeed = (Math.random() - 0.5) * 0.008;
+      this.animTime = null; // ms elapsed in squash-stretch, null = idle
+
+      this.gfx = new PIXI.Graphics();
+      this.gfx.x = x;
+      this.gfx.y = y;
+      this.gfx.eventMode = 'static';
+      this.gfx.cursor    = 'grab';
+
+      this.label = new PIXI.Text('', {
+        fontFamily: 'monospace', fontSize: 11, fill: 0xffffff, align: 'center',
+      });
+      this.label.anchor.set(0.5);
+      this.gfx.addChild(this.label);
+
+      this.gfx.on('pointerdown', (e) => {
+        dragTarget  = this;
+        dragOffsetX = e.global.x - this.gfx.x;
+        dragOffsetY = e.global.y - this.gfx.y;
+        dragVelX    = 0; dragVelY = 0;
+        prevDragX   = this.gfx.x;
+        prevDragY   = this.gfx.y;
+        prevDragT   = performance.now();
+        shapeLayer.addChild(this.gfx); // bring to front
+        e.stopPropagation();
+      });
+
+      shapeLayer.addChild(this.gfx);
+      this.redraw();
+    }
+
+    redraw() {
+      const color = this.flashTimer > 0 ? 0xffffff : colorFor(this.sides);
+      this.gfx.clear();
+      this.gfx.lineStyle(2, 0xffffff, 0.4);
+      this.gfx.beginFill(color, 0.88);
+      const pts = [];
+      for (let i = 0; i < this.sides; i++) {
+        const a = (i / this.sides) * Math.PI * 2 - Math.PI / 2;
+        pts.push(Math.cos(a) * this.radius, Math.sin(a) * this.radius);
+      }
+      this.gfx.drawPolygon(pts);
+      this.gfx.endFill();
+      this.gfx.hitArea = new PIXI.Circle(0, 0, this.radius);
+      this.label.text  = nameFor(this.sides);
+      this.label.style.fontSize = Math.max(8, Math.min(13, this.radius * 0.28));
+    }
+
+    startAnim() { this.animTime = 0; }
+
+    update(dt) {
+      if (this.mergeCooldown > 0) this.mergeCooldown -= dt;
+      if (this.flashTimer    > 0) { this.flashTimer -= dt; this.redraw(); }
+
+      if (this.animTime !== null) {
+        this.animTime += app.ticker.deltaMS;
+        const t = Math.min(this.animTime / 300, 1);
+        this.gfx.scale.set(animScale(t));
+        if (t >= 1) { this.animTime = null; this.gfx.scale.set(1); }
+      }
+
+      if (dragTarget === this) return;
+
+      // Decay throw inertia toward zero
+      const damp = Math.pow(DAMPING, dt);
+      this.ix *= damp;
+      this.iy *= damp;
+      if (Math.abs(this.ix) < 0.02) this.ix = 0;
+      if (Math.abs(this.iy) < 0.02) this.iy = 0;
+
+      this.gfx.x        += (this.vx + this.ix) * dt;
+      this.gfx.y        += (this.vy + this.iy) * dt;
+      this.gfx.rotation += this.rotSpeed * dt;
+
+      const { width: W, height: H } = app.screen;
+      const r = this.radius;
+      if (this.gfx.x < r)     { this.gfx.x = r;     this.vx = Math.abs(this.vx); this.ix = Math.abs(this.ix); }
+      if (this.gfx.x > W - r) { this.gfx.x = W - r; this.vx =-Math.abs(this.vx); this.ix =-Math.abs(this.ix); }
+      if (this.gfx.y < r)     { this.gfx.y = r;      this.vy = Math.abs(this.vy); this.iy = Math.abs(this.iy); }
+      if (this.gfx.y > H - r) { this.gfx.y = H - r;  this.vy =-Math.abs(this.vy); this.iy =-Math.abs(this.iy); }
+    }
+
+    destroy() {
+      this.alive = false;
+      if (dragTarget === this) dragTarget = null;
+      shapeLayer.removeChild(this.gfx);
+      this.gfx.destroy({ children: true });
+    }
+  }
+
+  function spawnShape(x, y, sides, radius) {
+    const s = new Shape(x, y, sides, radius);
+    shapes.push(s);
+    return s;
+  }
+
+  function merge(a, b) {
+    const mx        = (a.gfx.x + b.gfx.x) / 2;
+    const my        = (a.gfx.y + b.gfx.y) / 2;
+    const newSides  = Math.max(a.sides, b.sides) + 1;
+    const newRadius = Math.min(Math.sqrt(a.radius ** 2 + b.radius ** 2) * 0.87, 130);
+
+    spawnBurst(mx, my, colorFor(newSides));
+    playMergeSound(newSides);
+
+    a.destroy();
+    b.destroy();
+
+    const s = spawnShape(mx, my, newSides, newRadius);
+    s.mergeCooldown = 90;
+    s.flashTimer    = 18;
+    s.startAnim();
+    return s;
+  }
+
+  // ── Spawn 30 triangles in a soft grid so they start spread out ─────────────
+  const COLS = 6, ROWS = 5, COUNT = COLS * ROWS;
+  const margin = 60;
+  const W0 = window.innerWidth, H0 = window.innerHeight;
+  const cellW = (W0 - margin * 2) / COLS;
+  const cellH = (H0 - margin * 2) / ROWS;
+
+  for (let i = 0; i < COUNT; i++) {
+    const col = i % COLS, row = Math.floor(i / COLS);
+    const x = margin + col * cellW + cellW * (0.15 + Math.random() * 0.7);
+    const y = margin + row * cellH + cellH * (0.15 + Math.random() * 0.7);
+    const s = spawnShape(x, y, 3, 22 + Math.random() * 12);
+    s.mergeCooldown = 100 + Math.random() * 80; // staggered so startup isn't a chain reaction
+  }
+
+  // ── Game loop ──────────────────────────────────────────────────────────────
+  app.ticker.add((dt) => {
+    // Background dark-gray → black transition (1 s)
+    if (bgMs !== null) {
+      bgMs = Math.min(bgMs + app.ticker.deltaMS, 1000);
+      const t = bgMs / 1000;
+      const col = lerpColor(BG_START, BG_END, t * t); // ease-in
+      app.renderer.backgroundColor = col;
+      document.body.style.background = '#' + col.toString(16).padStart(6, '0');
+      if (bgMs >= 1000) bgMs = null;
+    }
+
+    const alive = shapes.filter(s => s.alive);
+    for (const s of alive) s.update(dt);
+
+    let didMerge = false;
+    outer:
+    for (let i = 0; i < alive.length; i++) {
+      for (let j = i + 1; j < alive.length; j++) {
+        const a = alive[i], b = alive[j];
+        if (!a.alive || !b.alive) continue;
+        if (a.mergeCooldown > 0 || b.mergeCooldown > 0) continue;
+        const dx = a.gfx.x - b.gfx.x;
+        const dy = a.gfx.y - b.gfx.y;
+        if (Math.sqrt(dx * dx + dy * dy) < (a.radius + b.radius) * 0.68) {
+          merge(a, b);
+          didMerge = true;
+          break outer;
+        }
+      }
+    }
+
+    if (didMerge) {
+      for (let i = shapes.length - 1; i >= 0; i--) {
+        if (!shapes[i].alive) shapes.splice(i, 1);
+      }
+    }
+
+    particleGfx.clear();
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      particleGfx.beginFill(p.color, p.alpha);
+      particleGfx.drawCircle(p.x, p.y, p.r);
+      particleGfx.endFill();
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      p.alpha -= 0.045 * dt;
+      p.r     *= 0.97;
+      if (p.alpha <= 0) particles.splice(i, 1);
+    }
+  });
+})();
+</script>
+</body>
+</html>
