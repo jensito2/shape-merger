@@ -290,9 +290,9 @@
     return s;
   }
 
-  // ── Spawn 30 triangles in a soft grid so they start spread out ─────────────
-  const COLS = 6, ROWS = 5, COUNT = COLS * ROWS;
-  const margin = 60;
+  // ── Spawn 14 triangles in a soft grid so they start spread out ─────────────
+  const COLS = 7, ROWS = 2, COUNT = COLS * ROWS;
+  const margin = 80;
   const W0 = window.innerWidth, H0 = window.innerHeight;
   const cellW = (W0 - margin * 2) / COLS;
   const cellH = (H0 - margin * 2) / ROWS;
@@ -301,7 +301,7 @@
     const col = i % COLS, row = Math.floor(i / COLS);
     const x = margin + col * cellW + cellW * (0.15 + Math.random() * 0.7);
     const y = margin + row * cellH + cellH * (0.15 + Math.random() * 0.7);
-    const s = spawnShape(x, y, 3, 22 + Math.random() * 12);
+    const s = spawnShape(x, y, 3, 26 + Math.random() * 15);
     s.mergeCooldown = 100 + Math.random() * 80; // staggered so startup isn't a chain reaction
   }
 
